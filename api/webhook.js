@@ -17,6 +17,30 @@ const SYNCED_TAG = 'Sincronizado Signy';
 // Cache en memoria para descartar peticiones casi instantáneas para el mismo lead
 const recentlyProcessed = new Map();
 
+// Blindaje absoluto: usuarios técnicos/soporte que NUNCA deben recibir tareas ni leads
+const SUPPORT_USER_ID = 7306169; // Cristina Orozco (cuenta técnica API)
+const BLOCKED_USER_IDS = new Set([SUPPORT_USER_ID, 0]);
+const FALLBACK_ADMIN_USER_ID = 15276199; // Jehosua Luna Monterde (admin Casas Riscos)
+
+const ADVISOR_NAME_TO_ID = {
+  'estrella cruz': 13193551,
+  'daniela martinez': 13193555,
+  'carolina sánchez': 15556864,
+  'carolina sanchez': 15556864,
+  'jehosua luna': 15276199,
+  'jehosua luna monterde': 15276199,
+  'anette estudillo': 15851612,
+  'lizbeth sánchez': 16148096,
+  'lizbeth sanchez': 16148096,
+  'mayram peña': 16148148,
+  'mayram pena': 16148148
+};
+
+function isBlockedOrInvalidUser(userId) {
+  const num = Number(userId);
+  return !num || Number.isNaN(num) || BLOCKED_USER_IDS.has(num);
+}
+
 // Mapeo oficial de Asesores Kommo (ID de Usuario) -> Signy Username
 const ADVISORS_MAP = {
   13193551: 'Estrella.Cruz',
@@ -461,10 +485,42 @@ async function processLead(leadId) {
 }
 
 /**
- * Crea una tarea automática asignada al asesor responsable en Kommo
+ * Crea una tarea automática asignada al asesor responsable en Kommo.
+ * BLINDAJE ESTRICTO: Jamás asigna tareas al usuario técnico de soporte (7306169) ni omite el responsable.
  */
 async function createTaskInKommo(leadId, responsibleUserId, taskText) {
   try {
+    let finalUserId = Number(responsibleUserId);
+
+    // Blindaje: si viene sin responsable o apunta a soporte (7306169), consultar el lead en Kommo
+    if (isBlockedOrInvalidUser(finalUserId)) {
+      try {
+        const res = await fetch(`https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/leads/${leadId}`, {
+          headers: { 'Authorization': `Bearer ${KOMMO_TOKEN}` }
+        });
+        if (res.ok && res.status !== 204) {
+          const freshLead = await res.json();
+          if (!isBlockedOrInvalidUser(freshLead.responsible_user_id)) {
+            finalUserId = Number(freshLead.responsible_user_id);
+          } else {
+            const cf = freshLead.custom_fields_values?.find(f => f.field_id === 2445975);
+            const rawName = (cf?.values?.[0]?.value || '').trim().toLowerCase();
+            if (rawName && ADVISOR_NAME_TO_ID[rawName]) {
+              finalUserId = ADVISOR_NAME_TO_ID[rawName];
+            }
+          }
+        }
+      } catch (lookupErr) {
+        console.warn(`Error consultando responsable real del lead ${leadId}:`, lookupErr);
+      }
+    }
+
+    // Si aún sigue siendo soporte/inválido, redirigir al administrador de Casas Riscos (nunca a 7306169)
+    if (isBlockedOrInvalidUser(finalUserId)) {
+      console.warn(`🛡️ BLINDAJE SIGNY: Lead ${leadId} no tenía asesor comercial válido (detectado: ${finalUserId}). Reasignando tarea de alerta al administrador de Casas Riscos (${FALLBACK_ADMIN_USER_ID}).`);
+      finalUserId = FALLBACK_ADMIN_USER_ID;
+    }
+
     const tasksUrl = `https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/tasks`;
     const dueTime = Math.floor(Date.now() / 1000) + (24 * 3600); // Vence en 24 horas
 
@@ -476,7 +532,7 @@ async function createTaskInKommo(leadId, responsibleUserId, taskText) {
       },
       body: JSON.stringify([
         {
-          responsible_user_id: responsibleUserId,
+          responsible_user_id: finalUserId,
           entity_id: leadId,
           entity_type: 'leads',
           text: taskText,
@@ -484,7 +540,7 @@ async function createTaskInKommo(leadId, responsibleUserId, taskText) {
         }
       ])
     });
-    console.log(`Tarea creada exitosamente en el lead ${leadId} para el usuario ${responsibleUserId}`);
+    console.log(`Tarea creada exitosamente en el lead ${leadId} para el usuario ${finalUserId}`);
   } catch (e) {
     console.error('Error creando tarea en Kommo:', e);
   }

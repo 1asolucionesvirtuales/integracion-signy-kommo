@@ -16,8 +16,44 @@ const STATUS_VENTA_PERDIDA = 143;
 // Interruptor de Pausa: Integración 100% activa en producción para Casas Riscos
 const IS_PAUSED = process.env.CLIENGO_PAUSED === 'true'; // Activo por defecto. Solo se pausa si CLIENGO_PAUSED='true' en Vercel
 
-// Asesora de respaldo si un lead en reactivación estaba asignado al usuario técnico de soporte (7306169)
+// Blindaje absoluto: usuarios técnicos/soporte que NUNCA deben recibir leads ni tareas
+const SUPPORT_USER_ID = 7306169; // Cristina Orozco (cuenta técnica API)
+const BLOCKED_USER_IDS = new Set([SUPPORT_USER_ID, 0]);
+
+// Asesora de respaldo SOLO para casos extremos donde un lead ya salió de Leads Entrantes
+// y quedó huérfano o en soporte (7306169) sin que el bot inicial de Kommo lo reasignara
 const FALLBACK_ADVISOR = 13193551; // Estrella Cruz
+
+// Mapeo del campo personalizado "Asesor Responsable" (2445975) -> ID de usuario Kommo
+const ADVISOR_NAME_TO_ID = {
+  'estrella cruz': 13193551,
+  'daniela martinez': 13193555,
+  'carolina sánchez': 15556864,
+  'carolina sanchez': 15556864,
+  'jehosua luna': 15276199,
+  'jehosua luna monterde': 15276199,
+  'anette estudillo': 15851612,
+  'lizbeth sánchez': 16148096,
+  'lizbeth sanchez': 16148096,
+  'mayram peña': 16148148,
+  'mayram pena': 16148148
+};
+
+function isBlockedOrInvalidUser(userId) {
+  const num = Number(userId);
+  return !num || Number.isNaN(num) || BLOCKED_USER_IDS.has(num);
+}
+
+function getAdvisorFromCustomField(lead) {
+  const cf = lead?.custom_fields_values?.find(f => f.field_id === 2445975);
+  const rawName = (cf?.values?.[0]?.value || '').trim().toLowerCase();
+  if (!rawName) return null;
+  return ADVISOR_NAME_TO_ID[rawName] || null;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 // Mapeo oficial de Sitios Web de Cliengo a Desarrollos de Casas Riscos
 const WEBSITES_MAP = {
@@ -310,25 +346,47 @@ function mergeDevelopment(existingCustomFields = [], devInteres) {
 }
 
 /**
- * Crea una tarea para el asesor responsable en Kommo CRM
+ * Crea una tarea para el asesor responsable en Kommo CRM.
+ * BLINDAJE ESTRICTO: Jamás omite responsible_user_id ni asigna tareas al usuario de soporte (7306169).
  */
 async function createTaskInKommo(leadId, responsibleUserId, taskText) {
   try {
+    let finalUserId = Number(responsibleUserId);
+
+    // Si no llegó un asesor válido o es soporte (7306169), consultar el lead en Kommo
+    if (isBlockedOrInvalidUser(finalUserId)) {
+      const currentLead = await getLeadFromKommo(leadId);
+      if (currentLead) {
+        if (!isBlockedOrInvalidUser(currentLead.responsible_user_id)) {
+          finalUserId = Number(currentLead.responsible_user_id);
+        } else {
+          const cfAdvisor = getAdvisorFromCustomField(currentLead);
+          if (!isBlockedOrInvalidUser(cfAdvisor)) {
+            finalUserId = Number(cfAdvisor);
+          }
+        }
+      }
+    }
+
+    // Blindaje final: Kommo asigna al dueño del token (7306169) si se omite responsible_user_id.
+    // Por lo tanto, jamás crear una tarea sin un asesor comercial válido distinto de 7306169.
+    if (isBlockedOrInvalidUser(finalUserId)) {
+      console.warn(`🛡️ BLINDAJE ACTIVO: Se omitió la creación de tarea en lead ${leadId} porque no tiene un asesor comercial válido asignado aún (detectado: ${finalUserId}).`);
+      return null;
+    }
+
     // Vencimiento a las 24 horas siguientes (timestamp en segundos)
     const completeTill = Math.floor(Date.now() / 1000) + 86400;
 
-    const taskObj = {
-      entity_id: leadId,
-      entity_type: 'leads',
-      text: taskText,
-      complete_till: completeTill
-    };
-
-    if (responsibleUserId && responsibleUserId !== 7306169 && responsibleUserId !== 0) {
-      taskObj.responsible_user_id = responsibleUserId;
-    }
-
-    const payload = [taskObj];
+    const payload = [
+      {
+        responsible_user_id: finalUserId,
+        entity_id: leadId,
+        entity_type: 'leads',
+        text: taskText,
+        complete_till: completeTill
+      }
+    ];
 
     const res = await fetch(`https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/tasks`, {
       method: 'POST',
@@ -347,7 +405,7 @@ async function createTaskInKommo(leadId, responsibleUserId, taskText) {
 
     const data = await res.json();
     const taskId = data._embedded?.tasks?.[0]?.id;
-    console.log(`Tarea creada exitosamente en Kommo (ID: ${taskId}) para lead ${leadId}`);
+    console.log(`Tarea creada exitosamente en Kommo (ID: ${taskId}) para lead ${leadId} -> asesor ${finalUserId}`);
     return taskId;
   } catch (err) {
     console.error('Error creando tarea en Kommo:', err);
@@ -474,10 +532,10 @@ async function processCliengoLead(contact) {
     const mergedTags = mergeTags(targetLead._embedded?.tags || [], tagsToAdd);
     const updatedCustomFields = mergeDevelopment(targetLead.custom_fields_values || [], devInteres);
 
-    // Conservar la misma asesora que tenía asignada el lead
+    // Conservar la misma asesora que tenía asignada el lead (blindaje contra soporte 7306169)
     let assignedAdvisor = targetLead.responsible_user_id;
-    if (!assignedAdvisor || assignedAdvisor === 7306169 || assignedAdvisor === 0) {
-      assignedAdvisor = FALLBACK_ADVISOR; // Asesora real de respaldo si no tenía asesor o estaba en soporte
+    if (isBlockedOrInvalidUser(assignedAdvisor)) {
+      assignedAdvisor = getAdvisorFromCustomField(targetLead) || FALLBACK_ADVISOR;
     }
 
     const patchPayload = {
@@ -524,8 +582,8 @@ async function processCliengoLead(contact) {
     const updatedCustomFields = mergeDevelopment(targetLead.custom_fields_values || [], devInteres);
 
     let assignedAdvisor = targetLead.responsible_user_id;
-    if (!assignedAdvisor || assignedAdvisor === 7306169 || assignedAdvisor === 0) {
-      assignedAdvisor = FALLBACK_ADVISOR;
+    if (isBlockedOrInvalidUser(assignedAdvisor)) {
+      assignedAdvisor = getAdvisorFromCustomField(targetLead) || FALLBACK_ADVISOR;
     }
 
     const patchPayload = {
@@ -568,12 +626,44 @@ async function processCliengoLead(contact) {
 }
 
 /**
+ * Espera brevemente a que el bot inicial de distribución dinámica de Kommo asigne
+ * un asesor comercial real (distinto de 0 y de soporte 7306169).
+ */
+async function waitForKommoBotDistribution(leadId, maxAttempts = 3, delayMs = 1500) {
+  let latestLead = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await sleep(delayMs);
+    latestLead = await getLeadFromKommo(leadId);
+    if (!latestLead) continue;
+
+    if (!isBlockedOrInvalidUser(latestLead.responsible_user_id)) {
+      console.log(`✅ Bot de Kommo asignó el lead ${leadId} al asesor ${latestLead.responsible_user_id} (intento ${attempt}/${maxAttempts}).`);
+      return {
+        advisorId: Number(latestLead.responsible_user_id),
+        lead: latestLead
+      };
+    }
+
+    console.log(`⏳ Esperando distribución del bot de Kommo para lead ${leadId} (intento ${attempt}/${maxAttempts}, estado=${latestLead.status_id}, resp=${latestLead.responsible_user_id})...`);
+  }
+
+  return {
+    advisorId: null,
+    lead: latestLead
+  };
+}
+
+/**
  * Crea un nuevo Lead en "Leads Entrantes" (Unsorted) mediante formulario
- * para que Kommo aplique la distribución dinámica configurada por Casas Riscos.
+ * para que Kommo aplique la distribución dinámica del bot inicial del embudo.
+ * BLINDAJE: Incluye etiquetas desde la creación para no interferir con Unsorted,
+ * espera al bot de distribución para conocer al asesor real, y jamás deja el lead
+ * ni las tareas a nombre de soporte (7306169).
  */
 async function createUnsortedLeadInKommo(contact, devInteres, existingContactId = null) {
   const devMeta = KOMMO_DEVELOPMENTS[devInteres] || { value: devInteres };
   const leadTitle = `Cliengo - ${contact.name} (${devInteres})`;
+  const expectedTags = [`Cliengo-${devInteres}`, 'Página Web'];
 
   const contactCustomFields = [];
   if (contact.phone) {
@@ -616,7 +706,10 @@ async function createUnsortedLeadInKommo(contact, devInteres, existingContactId 
                 field_id: 2442681, // Fuente / Origen
                 values: [{ value: 'Chatbot' }]
               }
-            ]
+            ],
+            _embedded: {
+              tags: expectedTags.map(name => ({ name }))
+            }
           }
         ],
         contacts: embeddedContacts
@@ -656,48 +749,61 @@ async function createUnsortedLeadInKommo(contact, devInteres, existingContactId 
     throw new Error(`No se pudo obtener el ID del lead creado en Leads Entrantes: ${JSON.stringify(data)}`);
   }
 
-  console.log(`Lead creado exitosamente en Leads Entrantes (ID: ${newLeadId}) para distribución dinámica en Kommo.`);
+  console.log(`Lead creado en Leads Entrantes (ID: ${newLeadId}). Esperando distribución dinámica del bot de Kommo...`);
 
-  // Asignar tags al nuevo lead (en unsorted se agregan vía PATCH)
-  try {
-    await fetch(`https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/leads`, {
-      method: 'PATCH',
-      headers: {
-        'Authorization': `Bearer ${KOMMO_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify([
-        {
-          id: newLeadId,
-          _embedded: {
-            tags: [
-              { name: `Cliengo-${devInteres}` },
-              { name: 'Página Web' }
-            ]
-          }
-        }
-      ])
-    });
-  } catch (tagErr) {
-    console.warn('Error agregando tags al lead en unsorted:', tagErr);
+  // 1. Esperar sin hacer PATCH prematuro para que el bot inicial de Kommo distribuya el lead
+  const { advisorId: botAdvisorId, lead: refreshedLead } = await waitForKommoBotDistribution(newLeadId);
+  let assignedAdvisor = botAdvisorId;
+
+  // 2. Blindaje de emergencia: si el lead ya salió de Leads Entrantes pero quedó en soporte (7306169),
+  // reasignarlo inmediatamente para que soporte jamás quede como responsable.
+  if (isBlockedOrInvalidUser(assignedAdvisor) && refreshedLead && refreshedLead.status_id !== STATUS_LEADS_ENTRANTES) {
+    if (Number(refreshedLead.responsible_user_id) === SUPPORT_USER_ID) {
+      const recoveredAdvisor = getAdvisorFromCustomField(refreshedLead) || FALLBACK_ADVISOR;
+      console.warn(`🛡️ BLINDAJE: Lead ${newLeadId} salió de Leads Entrantes asignado a soporte (7306169). Reasignando a asesor ${recoveredAdvisor}.`);
+      try {
+        await updateLeadInKommo(newLeadId, { responsible_user_id: recoveredAdvisor });
+        assignedAdvisor = recoveredAdvisor;
+      } catch (reassignErr) {
+        console.error(`Error reasignando lead ${newLeadId} fuera de soporte:`, reassignErr);
+      }
+    }
   }
 
-  // Insertar transcripción de chat como nota interna
+  // 3. Verificar si alguna etiqueta faltó (solo si el lead ya salió de Unsorted para no interferir con el bot)
+  if (refreshedLead && refreshedLead.status_id !== STATUS_LEADS_ENTRANTES) {
+    const currentTagNames = (refreshedLead._embedded?.tags || []).map(t => (t.name || '').toLowerCase().trim());
+    const missingTags = expectedTags.filter(t => !currentTagNames.includes(t.toLowerCase()));
+    if (missingTags.length > 0) {
+      try {
+        const merged = mergeTags(refreshedLead._embedded?.tags || [], missingTags);
+        await updateLeadInKommo(newLeadId, { _embedded: { tags: merged } });
+      } catch (tagErr) {
+        console.warn('Error completando tags faltantes:', tagErr);
+      }
+    }
+  }
+
+  // 4. Insertar transcripción de chat como nota interna
   if (contact.message) {
     const formattedTranscript = formatChatTranscript(contact.message, devInteres);
     await addNoteToKommo(newLeadId, formattedTranscript);
   }
 
-  // Crear tarea de seguimiento (sin forzar asesor para que Kommo lo asigne dinámicamente)
+  // 5. Crear tarea de seguimiento ÚNICAMENTE para el asesor real asignado por Kommo (nunca para soporte 7306169)
   const taskText = `💬 Nuevo lead Cliengo (${devInteres}): Prospecto recibido por el bot web. Revisa el chat en notas y contáctalo.`;
-  await createTaskInKommo(newLeadId, null, taskText);
+  const taskId = await createTaskInKommo(newLeadId, assignedAdvisor, taskText);
 
   return {
     action: 'created_new_lead_in_incoming',
     leadId: newLeadId,
     contactId: newContactId,
+    responsibleUserId: assignedAdvisor || null,
+    taskId: taskId || null,
     development: devInteres,
-    stage: 'Leads Entrantes (Incoming leads)'
+    stage: refreshedLead?.status_id === STATUS_CONTACTO_INICIAL
+      ? 'Contacto inicial (distribuido por bot Kommo)'
+      : 'Leads Entrantes (Incoming leads)'
   };
 }
 
